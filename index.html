@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Color Collector - Core Step 1</title>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --bg: #0f172a;
+            --text: #f8fafc;
+        }
+        body {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+        }
+        #app {
+            width: 100%;
+            max-width: 480px;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            position: relative;
+        }
+        /* カメラプレビューコンテナ */
+        .camera-container {
+            flex: 1;
+            position: relative;
+            background: #000;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        /* フラッシュエフェクト用オーバーレイ */
+        #flash {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: #fff;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.1s ease-out;
+            z-index: 10;
+        }
+        #flash.active {
+            opacity: 1;
+            transition: none; /* フラッシュ時は一瞬で白くする */
+        }
+        /* コントロールパネル */
+        .controls {
+            padding: 24px;
+            background: #1e293b;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 16px;
+            border-top: 1px solid #334155;
+        }
+        /* シャッターボタン */
+        #shutter-btn {
+            width: 72px;
+            height: 72px;
+            border-radius: 50%;
+            border: 6px solid #fff;
+            background: transparent;
+            cursor: pointer;
+            position: relative;
+            outline: none;
+            box-shadow: 0 0 15px rgba(0,0,0,0.5);
+        }
+        #shutter-btn::after {
+            content: '';
+            position: absolute;
+            top: 4px; left: 4px; right: 4px; bottom: 4px;
+            background: #ef4444;
+            border-radius: 50%;
+            transition: transform 0.1s ease;
+        }
+        #shutter-btn:active::after {
+            transform: scale(0.9);
+        }
+        /* 結果表示エリア */
+        .result-panel {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            width: 100%;
+            padding: 12px;
+            background: #0f172a;
+            border-radius: 12px;
+            box-shadow: inset 0 2px 4px rgba(0,0,0,0.3);
+        }
+        #color-preview {
+            width: 50px;
+            height: 50px;
+            border-radius: 8px;
+            border: 2px solid #334155;
+            background: #334155;
+        }
+        #color-info {
+            font-size: 1.1rem;
+            font-weight: bold;
+        }
+        /* 非表示の処理用Canvas */
+        canvas {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+
+<div id="app">
+    <div class="camera-container">
+        <video id="video" autoplay playsinline muted></video>
+        <div id="flash"></div>
+    </div>
+
+    <div class="controls">
+        <div class="result-panel">
+            <div id="color-preview"></div>
+            <div id="color-info">色をスキャンしてください</div>
+        </div>
+        <button id="shutter-btn" aria-label="シャッター"></button>
+    </div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+// TypeScript的な型定義を意識した変数宣言
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const shutterBtn = document.getElementById('shutter-btn');
+const flash = document.getElementById('flash');
+const colorPreview = document.getElementById('color-preview');
+const colorInfo = document.getElementById('color-info');
+
+const ctx = canvas.getContext('2d');
+
+/**
+ * 1. 背面カメラの起動
+ */
+async function initCamera() {
+    try {
+        const constraints = {
+            video: {
+                // 背面カメラ（環境カメラ）を最優先で要求
+                facingMode: { ideal: "environment" },
+                // スマホの縦画面に最適化しやすい解像度
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+            },
+            audio: false
+        };
+
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+    } catch (err) {
+        console.error("カメラの起動に失敗しました:", err);
+        colorInfo.textContent = "カメラの起動に失敗しました。権限を許可してください。";
+    }
+}
+
+/**
+ * 2. 画像から最頻出色（メインカラー）を抽出するロジック
+ * ※ 計算負荷を下げるため、ピクセルを一定間隔で間引き（サンプリング）しながらカウントします。
+ */
+function getDominantColor(canvasElement, context) {
+    const imgData = context.getImageData(0, 0, canvasElement.width, canvasElement.height);
+    const data = imgData.data;
+    const colorMap = {};
+
+    let maxCount = 0;
+    let dominantColor = "#000000";
+
+    // 4ピクセルごと（r,g,b,aの4要素ごと）かつ、ステップを挟んでサンプリング（高速化のため）
+    const step = 4; // 精度を上げたい場合は1に、軽くしたい場合は大きくする
+    for (let i = 0; i < data.length; i += 4 * step) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        const a = data[i + 3];
+
+        // 透明度が極端に低いピクセルは除外
+        if (a < 128) continue;
+
+        // カラーのブレを抑えるため、RGB値を一定の値で丸める（16階調に減色）
+        // これを行わないと、完全に一致するピクセルが少なくなり、正しい「メインカラー」が出にくくなります。
+        const rCount = Math.round(r / 16) * 16;
+        const gCount = Math.round(g / 16) * 16;
+        const bCount = Math.round(b / 16) * 16;
+
+        const rgbKey = `${rCount},${gCount},${bCount}`;
+
+        if (!colorMap[rgbKey]) {
+            colorMap[rgbKey] = 0;
+        }
+        colorMap[rgbKey]++;
+
+        if (colorMap[rgbKey] > maxCount) {
+            maxCount = colorMap[rgbKey];
+            // HEX文字列に変換
+            dominantColor = "#" + [rCount, gCount, bCount].map(v => {
+                const hex = Math.min(255, Math.max(0, v)).toString(16);
+                return hex.length === 1 ? "0" + hex : hex;
+            }).join("");
+        }
+    }
+
+    return dominantColor;
+}
+
+/**
+ * 3. シャッター処理 & エフェクト
+ */
+function captureColor() {
+    if (!video.videoWidth) return;
+
+    // 1. フラッシュエフェクトのトリガー
+    flash.classList.add('active');
+    setTimeout(() => {
+        flash.classList.remove('active');
+    }, 100);
+
+    // 2. ビデオの現在のフレームをCanvasに描画
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    // 3. 色の解析
+    const hexColor = getDominantColor(canvas, ctx);
+
+    // 4. UIの更新
+    colorPreview.style.backgroundColor = hexColor;
+    colorInfo.textContent = `検出された色: ${hexColor.toUpperCase()}`;
+}
+
+// イベントリスナーの登録
+shutterBtn.addEventListener('click', captureColor);
+
+// アプリ起動
+window.addEventListener('DOMContentLoaded', initCamera);
+</script>
+</body>
+</html>
+
